@@ -19,6 +19,11 @@ OOP pillars → UML → SOLID → Design Patterns intro → Strategy → Factory
 | 23 | [Lecture 23](#lecture-23-case-study--payment-gateway-system) | Case Study: Payment Gateway System |
 | 24 | [Lecture 24](#lecture-24-case-study--discount-coupon-engine) | Case Study: Discount Coupon Engine |
 | 25 | [Lecture 25](#lecture-25-bridge-design-pattern) | Bridge Design Pattern |
+| 26 | [Lecture 26](#lecture-26-case-study--zepto-quick-commerce-clone) | Case Study: Zepto Quick-Commerce Clone |
+| 27 | [Lecture 27](#lecture-27-case-study--tinder-dating-app-clone) | Case Study: Tinder Dating App Clone |
+| 28 | [Lecture 28](#lecture-28-builder-design-pattern) | Builder Design Pattern |
+| 29 | [Lecture 29](#lecture-29-iterator-design-pattern) | Iterator Design Pattern |
+| 30 | [Lecture 30](#lecture-30-flyweight-design-pattern) | Flyweight Design Pattern |
 
 ---
 
@@ -807,3 +812,758 @@ Lecture 24 — Discount Coupon Engine:
 | 20 | **Multi-pattern case study (Payment Gateway)** | **23** | **System Design** |
 | 21 | **Multi-pattern case study (Discount Coupon Engine + thread safety)** | **24** | **System Design** |
 | 22 | **Bridge Pattern (Abstraction × Implementation)** | **25** | **Structural** |
+
+
+---
+
+## Lecture 26: Case Study — Zepto Quick-Commerce Clone
+
+**🎯 In one line:** Designs a 10-minute dark-store grocery delivery system using Singletons, Simple Factory, Strategy, and storage abstraction.
+
+**🧠 The big idea (plain words):**
+Quick-commerce apps like Zepto or Blinkit don't ship from one huge warehouse far away — they stock small neighbourhood **DarkStores** within ~5 km of the user. This case study models `Product` creation via a **Simple Factory**, hides how inventory is persisted using an abstract `InventoryStore` (**DIP / Bridge**), keeps restocking rules swappable via **Strategy** (`ReplenishStrategy`), and manages nearby stores and orders with **Singletons** (`DarkStoreManager` and `OrderManager`). The signature feature is **smart order fulfillment**: if the closest dark store has everything, 1 delivery partner delivers it; otherwise `OrderManager` automatically splits the order across multiple nearby stores and assigns a partner per store.
+
+**🌍 Real-world analogy:**
+Think of ordering milk, bananas, and chocolates on **Zepto / Blinkit**. The store 1 km away has milk and 2 bananas, while the store 2 km away has the 3rd banana and chocolates. Instead of failing your order, the dispatch desk (`OrderManager`) checks nearby dark stores closest-first (`DarkStoreManager`), grabs what it can from Store A with Rider 1, and grabs the rest from Store C and B with Riders 2 and 3.
+
+**📌 Key concepts:**
+
+| Pattern / Component | Class in repo | Role |
+|---|---|---|
+| **Simple Factory** | `ProductFactory::createProduct(sku)` | Builds `Product(sku, name, price)` from SKU ID (simulating DB lookup) |
+| **DIP / Storage Abstraction** | `InventoryStore` ← `DbInventoryStore` | Decouples `InventoryManager` from `std::map` storage details |
+| **Strategy** | `ReplenishStrategy` (`ThresholdReplenishStrategy`, `WeeklyReplenishStrategy`) | Swappable restocking rules per `DarkStore` |
+| **Singleton** | `DarkStoreManager`, `OrderManager` | Global store locator (distance-sorted) and checkout/order orchestrator |
+| **Static Facade Helper** | `ZeptoHelper` | `initialize()` seeds 3 stores; `showAllItems()` aggregates unique SKUs within 5 km |
+
+**⚠️ The problem it solves:**
+Without separating store lookup, inventory storage, restocking rules, and order splitting, `OrderManager` would hardcode SQL maps, shipping distances, and restock logic in one brittle class.
+
+```cpp
+// ❌ BAD: Order placement directly pokes store maps & fails if 1 store misses 1 item
+if (storeA.stock[banana] < 3) throw "Out of stock!"; // fails even when storeC has 5 bananas!
+
+// ✅ GOOD: Closest-first lookup + automatic multi-store splitting
+// In main(): cart has Apple(101)x4, Banana(102)x3, Chocolate(103)x2
+OrderManager::getInstance()->placeOrder(user, user->cart);
+```
+
+*Concrete dry-run trace from `main()` (User `Aditya` at `(1, 1)`, max radius `5.0 km`):*
+1. `DarkStoreManager` sorts nearby stores by distance: **`DarkStoreA` `(0,0)` ~1.41 km** → **`DarkStoreC` `(2,3)` ~2.24 km** → **`DarkStoreB` `(4,1)` 3.00 km**.
+2. Closest store `DarkStoreA` only has 2 Bananas (needs 3) and 0 Chocolates → `allInFirst = false`, enters split flow:
+   - **`DarkStoreA`:** supplies `Apple x4` & `Banana x2` → assigns **`Partner1`** (remaining: Banana x1, Chocolate x2)
+   - **`DarkStoreC`:** supplies `Banana x1` → assigns **`Partner2`** (remaining: Chocolate x2)
+   - **`DarkStoreB`:** supplies `Chocolate x2` → assigns **`Partner3`** (cart fulfilled → stops loop!)
+
+**💻 Code walkthrough:**
+
+*1. Storage Abstraction & Strategy — from `Lecture 26/C++ Code/ZeptoClone.cpp`:*
+```cpp
+class InventoryStore {                            // Abstract storage contract
+public:
+    virtual ~InventoryStore() {}
+    virtual void addProduct(Product* prod, int qty) = 0;
+    virtual void removeProduct(int sku, int qty) = 0;
+    virtual int checkStock(int sku) = 0;
+    virtual vector<Product*> listAvailableProducts() = 0;
+};
+
+class ReplenishStrategy {                         // STRATEGY: how a DarkStore restocks
+public:
+    virtual void replenish(InventoryManager* manager, map<int,int> items) = 0;
+    virtual ~ReplenishStrategy() {}
+};
+
+class ThresholdReplenishStrategy : public ReplenishStrategy {
+    int threshold;
+public:
+    ThresholdReplenishStrategy(int t) : threshold(t) {}
+    void replenish(InventoryManager* mgr, map<int,int> items) override {
+        for (auto it : items) {
+            if (mgr->checkStock(it.first) < threshold) // Restock only low-inventory SKUs
+                mgr->addStock(it.first, it.second);
+        }
+    }
+};
+```
+> **Why:** `InventoryManager` talks only to `InventoryStore`, so swapping `DbInventoryStore` for Redis/Postgres later touches zero business logic. Meanwhile, each `DarkStore` can independently use `ThresholdReplenishStrategy` or `WeeklyReplenishStrategy`.
+
+*2. Distance-sorted lookup & Order Splitting — from `ZeptoClone.cpp`:*
+```cpp
+// DarkStoreManager sorts nearby stores closest-first
+vector<DarkStore*> getNearbyDarkStores(double ux, double uy, double maxDist) {
+    vector<pair<double,DarkStore*>> distList;
+    for (auto ds : *darkStores) {
+        double d = ds->distanceTo(ux, uy);        // Euclidean sqrt((x-ux)^2 + (y-uy)^2)
+        if (d <= maxDist) distList.push_back({d, ds});
+    }
+    sort(distList.begin(), distList.end(), [](auto &a, auto &b){ return a.first < b.first; });
+    // ... extract DarkStore* vector
+}
+
+// OrderManager::placeOrder checks closest store first; if incomplete, splits greedily:
+for (DarkStore* store : nearbyDarkStores) {
+    if (allItems.empty()) break;                  // Stop as soon as every SKU is satisfied
+    // take min(availableQty, qtyNeeded) for matching SKUs → store->removeStock(...)
+    // if anything was taken from this store, assign a DeliveryPartner
+}
+```
+> **Why:** Trying a single closest store first avoids paying 2–3 riders unnecessarily when 1 store can fulfill everything; falling back greedily in distance order minimizes delivery time when splitting is unavoidable.
+
+**🖼️ UML / diagram:**
+
+Full System UML (from `Lecture 26/UML.jpeg`):
+
+![Zepto Clone UML](assets/lecture-26/UML.jpeg)
+
+> **How to read:**
+> 1. **Left (`Zepto`, `ProductFactory`, `User`, `Cart`, `DeliveryPartner`):** Entry helper (`ZeptoHelper`), factory creating `Product` models, and `User` owning `Cart`.
+> 2. **Top-right (`InventoryStore` ← `DBInventoryStore`, `InventoryManager`, `ReplenishStrategy`, `DarkStore`):** Each `DarkStore` composes an `InventoryManager` (which talks to abstract `InventoryStore`) and a `ReplenishStrategy`.
+> 3. **Bottom-right (`DarkStoreManager`, `OrderManager`, `Order`):** Two Singletons — `DarkStoreManager` locates nearby stores; `OrderManager` pulls from `DarkStoreManager` to build `Order` objects with multiple `DeliveryPartner`s.
+
+**🔗 Connects to:** Built with the exact same layered architecture as **Tomato** (Lecture 11 — models, managers, strategies, factories) and uses **Simple Factory** (L09), **Singleton** (L10), **Strategy** (L08), and **DIP** (L06).
+
+**❌ Common mistakes:**
+- **Duplicating `InventoryStore` logic inside `DarkStore`** — keep storage (`DbInventoryStore`) separate from `InventoryManager` and store location/orchestration (`DarkStore`).
+- **Always splitting orders even when the nearest store has 100% stock** — wasting riders and money; check `allInFirst` before splitting!
+- **Watch two real C++ memory bugs in `ZeptoClone.cpp`:**
+  1. `DarkStore::addStock` (line 271) allocates `Product* prod = ProductFactory::createProduct(sku);` and never uses or deletes it before calling `inventoryManager->addStock(sku, qty)` (which allocates its own `Product*`). Also `DarkStore`'s constructor leaves `replenishStrategy` uninitialized (`setReplenishStrategy` must be called).
+  2. `OrderManager::placeOrder` (lines 594–598) pushes `order` into `orders`, then immediately `delete`s `dp` and `item.first` inside `order`, leaving dangling pointers in `orders`!
+
+**🎤 Interview one-liners:**
+- "We isolate storage behind `InventoryStore` (DIP), isolate restocking rules in `ReplenishStrategy` (Strategy), and keep global lookup/dispatch in `DarkStoreManager` and `OrderManager` Singletons."
+- "For fulfillment, we check the nearest dark store first to avoid split deliveries, and only fall back to greedy nearest-first splitting when a single store lacks full inventory."
+
+**🧪 Self-test:**
+
+1. Why does `DarkStore` talk to `InventoryManager` → `InventoryStore` instead of holding a `map<int, int>` directly?
+<details><summary>Answer</summary>Separating `InventoryStore` (storage mechanism) from `InventoryManager` (operations) and `DarkStore` (physical warehouse + coordinates + replenishment) follows SRP and DIP — you can swap `DbInventoryStore` for Redis/SQL later without changing `DarkStore`.</details>
+
+2. In `main()`, why are **3** delivery partners assigned for Aditya's cart instead of 1?
+<details><summary>Answer</summary>Closest `DarkStoreA` has only 2 Bananas (cart needs 3) and 0 Chocolates, so `allInFirst` is `false`. Splitting takes Apple×4 + Banana×2 from `DarkStoreA` (`Partner1`), Banana×1 from `DarkStoreC` (`Partner2`), and Chocolate×2 from `DarkStoreB` (`Partner3`).</details>
+
+3. What guarantees `ZeptoHelper::showAllItems` doesn't show duplicate products when multiple stores sell Apples (`SKU 101`)?
+<details><summary>Answer</summary>It collects results into `map<int, double> skuToPrice` checking `if (skuToPrice.count(sku) == 0)` before inserting, deduplicating by SKU across all stores within 5 km.</details>
+
+4. What bug exists in `OrderManager::placeOrder` lines 594–598 if someone later inspects `OrderManager::getAllOrders()`?
+<details><summary>Answer</summary>`placeOrder` stores `order` inside `orders`, then deletes every `dp` in `order->partners` and `item.first` in `order->items` — leaving dangling pointers in `orders`! Those cleanups belong in `~Order()`, not at the end of `placeOrder()`.</details>
+
+**⚡ 10-second memory box:**
+> - **Zepto = DarkStores within 5 km + Nearest-First Order Splitting.**
+> - **Factory** (`ProductFactory`) + **DIP** (`InventoryStore`) + **Strategy** (`ReplenishStrategy`) + **Singletons** (`DarkStoreManager`, `OrderManager`).
+> - Rule: **1 store has all → 1 partner**; otherwise **greedy split across sorted nearby stores**.
+
+---
+
+## Lecture 27: Case Study — Tinder Dating App Clone
+
+**🎯 In one line:** Designs a location-aware swipe, match-scoring, and real-time chat system using Observer, Strategy, Factory, and Facade.
+
+**🧠 The big idea (plain words):**
+A dating app like Tinder has four core responsibilities: storing user profiles & preferences, discovering nearby candidates using geospatial math (Haversine distance), scoring compatibility (**Strategy + Factory**), and notifying both users when a mutual right-swipe opens a chat room (**Observer**). Wrapping everything behind a `DatingApp` **Facade + Singleton** gives the client simple calls like `findNearbyUsers()`, `swipe()`, and `sendMessage()` while keeping matching, location, and notifications cleanly modular.
+
+**🌍 Real-world analogy:**
+Think of **Tinder / Hinge**. You set your location, age/gender preferences, and interests. The app filters nearby profiles within 5 km (**LocationStrategy**), scores candidates (**Matcher** strategy: basic rules vs shared interests vs closeness), quietly records your left/right swipes, and only rings the bell (**NotificationObserver**) and unlocks a private **ChatRoom** when *both* people swipe right!
+
+**📌 Key concepts:**
+
+| Pattern used | Class in repo | Role in the Dating App |
+|---|---|---|
+| **Observer + Singleton** | `NotificationService` & `UserNotificationObserver` | Users self-register on creation; notified on matches & new messages |
+| **Strategy + Singleton** | `LocationService` & `BasicLocationStrategy` | Filters users within `maxDistance` using Haversine Earth distance |
+| **Strategy + Simple Factory** | `Matcher` (`BasicMatcher`, `InterestsBasedMatcher`, `LocationBasedMatcher`) & `MatcherFactory` | Layered compatibility scoring algorithms |
+| **Facade + Singleton** | `DatingApp` | Orchestrates users, discovery, swiping, `ChatRoom` creation, and messaging |
+| **Law of Demeter** | `User::displayProfile()` | Delegates to `profile->display()` instead of leaking `profile` internals |
+
+**⚠️ The problem it solves:**
+Without Strategy and Observer, `DatingApp::swipe()` and `findNearbyUsers()` would contain tightly coupled Haversine math, hardcoded matching rules, and direct console/push calls to user objects.
+
+```cpp
+// ❌ BAD: Monolithic DatingApp mixing lat/lon math, scoring formulas, and notification logic
+double d = earthRadius * ...; if (u1.gender == ... && u1.sharedInterests...) { notify(); }
+
+// ✅ GOOD: Clean Facade + swappable Matcher/Location strategies + Observer notifications
+DatingApp* app = DatingApp::getInstance();
+vector<User*> feed = app->findNearbyUsers("user1", 5.0); // LocationService + Matcher
+app->swipe("user1", "user2", SwipeAction::RIGHT);        // waits for mutual like
+app->swipe("user2", "user1", SwipeAction::RIGHT);        // Match! Creates ChatRoom + notifies both!
+```
+
+*Concrete dry-run trace from `main()` (`Rohan` vs `Neha`):*
+1. **Discovery (`findNearbyUsers("user1", 5.0)`):** `LocationService` measures ~3.14 km between `(1.01, 1.02)` and `(1.03, 1.04)` (`<= 5.0` km). `LocationBasedMatcher` runs `BasicMatcher` (`0.5`: genders, ages 28 & 27, distances all pass) + `InterestsBasedMatcher` (`2/3` shared interests `Travel`, `Music` → `0.5 * 2/3`) + proximity bonus (`<= 0.2`) → score `> 0`, so **Neha** appears in feed!
+2. **Swipe 1 (`Rohan` → `RIGHT` on `Neha`):** Records `swipeHistory["user2"] = RIGHT`. `Neha->hasLiked("user1")` is `false` → no notification yet.
+3. **Swipe 2 (`Neha` → `RIGHT` on `Rohan`):** `Rohan->hasLiked("user2")` is `true`! Creates `ChatRoom("user2_user1")` and notifies both via `NotificationService`.
+4. **Chat:** `sendMessage("user1", "user2", ...)` appends `Message` to `ChatRoom` and notifies `"user2"`.
+
+**💻 Code walkthrough:**
+
+*1. Self-registering Observer + Swipe Match Detection — from `Lecture 27/C++ Code/TinderClone.cpp`:*
+```cpp
+User::User(const string& userId) {
+    id = userId;
+    profile = new UserProfile();
+    preference = new Preference();
+    notificationObserver = new UserNotificationObserver(userId);
+    NotificationService::getInstance()->registerObserver(userId, notificationObserver); // auto-subscribe!
+}
+
+bool DatingApp::swipe(const string& userId, const string& targetUserId, SwipeAction action) {
+    User* user = getUserById(userId);
+    User* targetUser = getUserById(targetUserId);
+    if (!user || !targetUser) return false;
+
+    user->swipe(targetUserId, action);
+    if (action == SwipeAction::RIGHT && targetUser->hasLiked(userId)) { // mutual like check!
+        ChatRoom* chatRoom = new ChatRoom(userId + "_" + targetUserId, userId, targetUserId);
+        chatRooms.push_back(chatRoom);
+        NotificationService::getInstance()->notifyUser(userId, "You have a new match with " + targetUser->getProfile()->getName() + "!");
+        NotificationService::getInstance()->notifyUser(targetUserId, "You have a new match with " + user->getProfile()->getName() + "!");
+        return true;
+    }
+    return false;
+}
+```
+> **Why:** Every user gets a `UserNotificationObserver` automatically on construction (and removes it in `~User()`), so `DatingApp` just calls `notifyUser()` without knowing how alerts are delivered.
+
+*2. Composed Matcher Hierarchy (Strategy + Factory) — from `TinderClone.cpp`:*
+```cpp
+// BasicMatcher returns 0.5 if mutual gender, age, and distance criteria pass (else 0.0)
+class InterestsBasedMatcher : public Matcher {
+public:
+    double calculateMatchScore(User* u1, User* u2) override {
+        BasicMatcher basicMatcher;
+        double baseScore = basicMatcher.calculateMatchScore(u1, u2); // Reuse basic checks!
+        if (baseScore == 0.0) return 0.0;
+        // Count shared interests, add up to +0.5 bonus
+        return baseScore + interestScore;
+    }
+};
+
+class LocationBasedMatcher : public Matcher {
+public:
+    double calculateMatchScore(User* u1, User* u2) override {
+        InterestsBasedMatcher interestsMatcher;
+        double baseScore = interestsMatcher.calculateMatchScore(u1, u2); // Reuse basic + interests!
+        if (baseScore == 0.0) return 0.0;
+        // Add up to +0.2 proximity bonus: 0.2 * (1.0 - distance / maxDistance)
+        return baseScore + proximityScore;
+    }
+};
+```
+> **Why:** Each richer matcher composes the simpler matcher before adding its own bonus points, avoiding copying gender/age/distance validation three times.
+
+**🖼️ UML / diagram:**
+
+Full System UML (from `Lecture 27/UML.jpeg`):
+
+![Tinder Clone UML](assets/lecture-27/UML.jpeg)
+
+> **How to read:**
+> 1. **Left (`DatingApp`, `ChatRoom`, `Message`):** Facade Singleton holding all `User`s, `ChatRoom`s, and the current `Matcher`.
+> 2. **Top-middle & Right (`NotificationService` → `NotificationObserver`, `User` → `UserProfile`/`Preference`/`Location`/`Interest`):** Domain model + Observer setup where `User` registers its observer and stores `swipeHistory`.
+> 3. **Bottom (`LocationService` → `LocationStrategy`; `MatcherFactory` → `Matcher` ← 3 concrete matchers):** Notice the arrows along the bottom between `LocationBasedMatcher` → `InterestBaseMatcher` → `BasicMatcher`, showing how each tier delegates to the previous one.
+
+**🔗 Connects to:** Direct cousin of **Tomato** (L11), **Music Player** (L18), and **Zepto** (L26): **Facade + Singletons + Strategy + Factory**, plus **Self-registering Observer** from Notification System (L14)!
+
+**❌ Common mistakes:**
+- **Checking one-sided swipes or creating duplicate chat rooms** — `swipe` only creates a `ChatRoom` when `action == RIGHT && targetUser->hasLiked(userId)`. Notice `findNearbyUsers` also checks `hasInteractedWith()` so already-swiped users don't reappear in your discovery feed!
+- **Forgetting to sort candidates by score** — `findNearbyUsers` computes `double score = matcher->calculateMatchScore(...)` and filters `score > 0`, but never actually sorts `filteredUsers` descending by `score` (easy interview follow-up!).
+- **Stale observer pointers on destruction** — `User::~User()` calls `NotificationService::getInstance()->removeObserver(id)` before deleting `notificationObserver`; skipping that leaves a dangling pointer in the map.
+- **Note `Matcher::calculateMatchScore` stack instantiation** — `InterestsBasedMatcher` instantiates `BasicMatcher` cleanly on the stack, whereas `LocationBasedMatcher` depends directly on `InterestsBasedMatcher` (if you wanted dynamic chaining instead, Decorator or Chain would work).
+
+**🎤 Interview one-liners:**
+- "`DatingApp` acts as a Facade coordinating three independent subsystems: geospatial filtering (`LocationService` Strategy), compatibility scoring (`Matcher` Strategy + Factory), and match/chat alerts (`NotificationService` Observer)."
+- "Matchers layer on top of one another cleanly — `LocationBasedMatcher` delegates to `InterestsBasedMatcher`, which delegates to `BasicMatcher` — so failing a basic dealbreaker short-circuits early with `0.0`."
+
+**🧪 Self-test:**
+
+1. Why does `User`'s destructor call `NotificationService::getInstance()->removeObserver(id)`?
+<details><summary>Answer</summary>Because `User` registered its `notificationObserver` on creation and owns/deletes that observer in `~User()`. Without unregistering first, `NotificationService` would hold a dangling pointer and crash during `notifyAll()`.</details>
+
+2. What is the maximum possible score returned by `LocationBasedMatcher`?
+<details><summary>Answer</summary>Up to **1.2** (`0.5` from `BasicMatcher` + up to `0.5` from shared interests + up to `0.2` proximity bonus when distance is `0`).</details>
+
+3. What prevents Rohan from seeing Neha again in `findNearbyUsers("user1")` after swiping left or right on her?
+<details><summary>Answer</summary>`findNearbyUsers` checks `if (user->hasInteractedWith(otherUser->getId())) continue;` which checks if `otherUserId` exists in `user`'s `swipeHistory` map.</details>
+
+4. Notice `DatingApp::setMatcher(MatcherType type)` calls `MatcherFactory::createMatcher`. How does that support OCP?
+<details><summary>Answer</summary>You can introduce a new `Matcher` (e.g., `EloRatingMatcher`) and wire it into `MatcherFactory` without rewriting `DatingApp::findNearbyUsers()` or `swipe()`.</details>
+
+**⚡ 10-second memory box:**
+> - **Tinder = Discovery (Location Strategy) + Scoring (Matcher Strategy/Factory) + Alerts (Observer) under `DatingApp` Facade.**
+> - **Mutual Right Swipe:** `RIGHT && target->hasLiked(user)` → create `ChatRoom` + notify both.
+> - **Feed rule:** within `maxDistance` ∧ `!hasInteractedWith` ∧ `matchScore > 0`.
+
+---
+
+## Lecture 28: Builder Design Pattern
+
+**🎯 In one line:** Construct complex, immutable objects step-by-step using fluent chaining instead of dozens of overloaded constructors.
+
+**🧠 The big idea (plain words):**
+When a class like `HttpRequest` has 2 required fields (`url`, `method`) and 4+ optional fields (`headers`, `queryParams`, `body`, `timeout`), constructors explode into ugly 4-, 5-, and 6-argument overloads where callers easily mix up parameter order or pass dummy values. Exposing public setters fixes readability, *but* makes the object **mutable** and lets callers use a half-built object before required fields are validated. The **Builder** pattern moves object construction into a separate `HttpRequestBuilder` with a **private `HttpRequest()` constructor**, fluent `.withX()` methods returning `*this`, and one `.build()` gate that validates and returns an immutable `HttpRequest` (with **Director** for reusable presets and **Step Builder** to enforce mandatory fields at compile time!).
+
+**🌍 Real-world analogy:**
+Think of ordering a **custom Subway sandwich / Pizza**. Instead of memorizing 50 combo menu numbers (`Constructor(bread, size, cheese, veg1, veg2, sauce)` — *telescoping constructors*) or grabbing an empty bun and stuffing fillings yourself mid-meal (*mutable setters*), you tell the sandwich artist step-by-step: *"Italian bread → grilled paneer → extra cheese → no olives → bake it (`build()`)"*. Only after `.build()` do you get your finished, unchangeable sandwich! And **Director** is like asking for *"The Chef's Special Veggie Sub"* preset.
+
+**📌 Key concepts:**
+
+| Variant / Term | Meaning | Repo file |
+|---|---|---|
+| **Telescoping Constructors** | Multiple overloaded constructors for every param combo (problem!) | `WithoutBuilder.cpp` |
+| **Simple / Fluent Builder** | Private target constructor + `friend` Builder + `.withX()` chaining + `.build()` validation | `BuilderPattern.cpp` |
+| **Director** | Encapsulates common pre-configured build recipes (`createGetRequest`, `createJsonPostRequest`) | `BuilderWithDirector.cpp` |
+| **Step Builder** | Chained step interfaces forcing required fields in exact order **at compile time** | `StepBuilder.cpp` |
+
+**⚠️ The problem it solves:**
+Look at the 4 problems listed in `Lecture 28/Notes/Conclusions.jpeg`: **Constructor explosion**, **Inconsistent object states**, **Mutable objects** (from public setters), and **Difficulty in validation**.
+
+```cpp
+// ❌ BAD (WithoutBuilder.cpp): Telescoping constructor OR unsafe mutable setters
+HttpRequest* r1 = new HttpRequest("https://api.example.com", "POST", 60, headers, params, body);
+HttpRequest* r2 = new HttpRequest("https://api.example.com"); // forgot required setup? nothing stops you!
+r2->setTimeout(60); // Object is mutable — anyone can change fields anytime later
+
+// ✅ GOOD (BuilderPattern.cpp): Readable, centralized validation, immutable result
+HttpRequest req = HttpRequestBuilder()
+    .withUrl("https://api.example.com")
+    .withMethod("POST")
+    .withHeader("Content-Type", "application/json")
+    .withTimeout(60)
+    .build(); // Private constructor + no setters → immutable after .build()!
+```
+
+**💻 Code walkthrough:**
+
+*1. Fluent Builder — from `Lecture 28/C++ Code/BuilderPattern.cpp`:*
+```cpp
+class HttpRequest {
+private:
+    string url, method, body;
+    map<string, string> headers, queryParams;
+    int timeout;
+    HttpRequest() {}                              // Private! Only Builder can construct
+public:
+    friend class HttpRequestBuilder;
+    void execute() { /* ... no public setters → object cannot be mutated later! */ }
+};
+
+class HttpRequestBuilder {
+    HttpRequest req;                              // Holds in-progress draft
+public:
+    HttpRequestBuilder& withUrl(const string& u)    { req.url = u; return *this; }
+    HttpRequestBuilder& withMethod(string m)        { req.method = m; return *this; }
+    HttpRequestBuilder& withTimeout(int t)          { req.timeout = t; return *this; }
+
+    HttpRequest build() {                         // Single centralized validation point
+        if (req.url.empty()) throw runtime_error("URL cannot be empty");
+        return req;
+    }
+};
+```
+> **Why:** `HttpRequest` has zero public constructors or setters. Until `.build()` succeeds, no invalid `HttpRequest` escapes; once returned, it stays consistent forever.
+
+*2. Director + Compile-time Step Builder — from `BuilderWithDirector.cpp` & `StepBuilder.cpp`:*
+```cpp
+// Director: reusable preset builds
+class HttpRequestDirector {
+public:
+    static HttpRequest createGetRequest(const string& url) {
+        return HttpRequestBuilder().withUrl(url).withMethod("GET").build();
+    }
+};
+
+// Step Builder: interfaces force exact compile-time order: Url → Method → Header → Optional → build()
+class UrlStep      { public: virtual MethodStep&   withUrl(const string& url) = 0; };
+class MethodStep   { public: virtual HeaderStep&   withMethod(string method) = 0; };
+class HeaderStep   { public: virtual OptionalStep& withHeader(string k, string v) = 0; };
+class OptionalStep {
+public:
+    virtual ~OptionalStep() {}
+    virtual OptionalStep& withBody(const string& body) = 0;
+    virtual OptionalStep& withTimeout(int timeout) = 0;
+    virtual HttpRequest build() = 0;              // build() ONLY exists on the final optional step!
+};
+```
+> **Why:** In Simple Builder, forgetting `.withUrl()` isn't caught until runtime inside `build()`. In **Step Builder**, `build()` doesn't even exist on `UrlStep` or `MethodStep` — your code **won't compile** unless you call `.withUrl(...)` → `.withMethod(...)` → `.withHeader(...)` in order!
+
+**🖼️ UML / diagram:**
+
+Simple Builder & Builder with Director (from `Lecture 28/Notes/Standard UML1.jpeg`):
+
+![Simple Builder and Director UML](assets/lecture-28/StandardUML1.jpeg)
+
+Step Builder UML (from `Lecture 28/Notes/Standard UML2.jpeg`):
+
+![Step Builder UML](assets/lecture-28/StandardUML2.jpeg)
+
+Summary Comparison Notes (from `Lecture 28/Notes/Conclusions.jpeg`):
+
+![Builder Conclusions](assets/lecture-28/Conclusions.jpeg)
+
+> **How to read:**
+> - **Standard UML1:** In Simple Builder, `Client` configures `Builder` which constructs `Target`. With a `Director`, `Client` can either ask `Director` for standard recipes (`1..*` builds using `Builder`) or use `Builder` directly.
+> - **Standard UML2:** `StepBuilder` inherits from sequential interfaces (`Step1 → Step2 → Build`); `Client` starts at `Step1`, and each step's return type unlocks only the next allowed interface!
+> - **Conclusions:** Summarizes the 4 flaws without Builder on the left vs Normal Builder, Director, and Step Builder benefits on the right.
+
+**🔗 Connects to:** Complements **Factory** (Lecture 09) — both are Creational patterns! **Factory** decides *which concrete subclass* to create in one shot (`Notification*`, `Order*`), whereas **Builder** constructs *one complex object* with many optional/ordered parts cleanly. Also uses method chaining (`return *this`), which is fluent API design.
+
+**❌ Common mistakes:**
+- **Adding public setters back onto `HttpRequest`** — breaks immutability! Put setters/`.withX()` only on the Builder, never the final product.
+- **Confusing Builder with Factory** — Factory picks *what type* to build (`Car` vs `Bike`); Builder configures *how one complex object* (`HttpRequest` with 10 fields) is assembled safely.
+- **Leaving default fields uninitialized in `HttpRequest`** — notice in `BuilderPattern.cpp`, `HttpRequest() {}` leaves `int timeout` uninitialized if `.withTimeout()` isn't called (in `BuilderWithDirector.cpp`, `createGetRequest` omits `.withTimeout()`, printing garbage!). Always give member defaults (`int timeout = 30; string method = "GET";`)!
+- **Heap leak in `StepBuilder::getBuilder()`** — `StepBuilder.cpp` line 126 allocates `new HttpRequestStepBuilder()` and never `delete`s it (`delete this;` inside `build()` or returning by smart pointer would be needed in production C++).
+
+**🎤 Interview one-liners:**
+- "Builder eliminates telescoping constructors and unsafe mutable setters by letting a fluent Builder validate all parameters centrally in `.build()` before returning an immutable object."
+- "Use a **Director** for common presets (`createGetRequest`) and a **Step Builder** when missing a mandatory field should be a compile-time error rather than a runtime exception."
+
+**🧪 Self-test:**
+
+1. Name all 4 problems solved by Builder (listed in `Conclusions.jpeg`).
+<details><summary>Answer</summary>1) Constructor explosion (too many overloads), 2) Inconsistent object states (partially filled objects), 3) Mutable objects (public setters), 4) Difficulty centralizing validations.</details>
+
+2. How does `StepBuilder.cpp` stop a programmer from calling `.build()` before `.withUrl()` and `.withMethod()`?
+<details><summary>Answer</summary>`getBuilder()` returns `UrlStep&` (which only has `withUrl` returning `MethodStep&`, returning `HeaderStep&`, returning `OptionalStep&`). Since `build()` is only declared on `OptionalStep`, the code won't compile until mandatory steps are completed.</details>
+
+3. What does adding a `Director` (like `HttpRequestDirector`) give you on top of Simple Builder?
+<details><summary>Answer</summary>Reusable, standard configurations (`createGetRequest`, `createJsonPostRequest`) so clients don't repeat boilerplate headers/methods across the codebase.</details>
+
+4. Spot the subtle C++ bug in `BuilderWithDirector.cpp` when `createGetRequest()` runs `getRequest.execute()`.
+<details><summary>Answer</summary>`HttpRequest` declares `int timeout;` with an empty constructor `HttpRequest() {}`, and `createGetRequest()` never calls `.withTimeout()`. So `timeout` holds uninitialized garbage unless initialized with a default like `int timeout = 30;`.</details>
+
+**⚡ 10-second memory box:**
+> - **Builder = Fluent assembly → 1 validation gate (`.build()`) → Immutable object.**
+> - Fixes **telescoping constructors** and **mutable setters**.
+> - Variants: **Simple** (fluent), **Director** (reusable presets), **Step Builder** (compile-time mandatory steps).
+
+---
+
+## Lecture 29: Iterator Design Pattern
+
+**🎯 In one line:** Provide a uniform `hasNext()` / `next()` way to traverse any collection without exposing its internal data structure.
+
+**🧠 The big idea (plain words):**
+Think about traversing a `LinkedList`, a `BinaryTree` (in-order), and a `Playlist` (`vector<Song>`). Internally they are completely different: pointers (`node->next`), tree recursion with a stack (`left → root → right`), and array indexing (`vec[index]`). Without **Iterator**, client code has to know the guts of each structure just to print its items! With Iterator, every container implements `Iterable<T>` (providing `getIterator()`) and hands back a dedicated `Iterator<T>` object with just two methods: `hasNext()` and `next()`. The client runs the exact same `while (it->hasNext())` loop for all three!
+
+**🌍 Real-world analogy:**
+Think of the **"Next Channel / Next Track" button on a TV remote or Spotify player**. Whether your songs live in an in-memory array, a linked list queue, or a shuffled tree on disk, you just press **Next** (`it->next()`) until the list ends (`it->hasNext()`) — you never reach inside the TV or hard drive to follow pointers yourself!
+
+**📌 Key concepts:**
+
+| Term | Meaning | Repo example |
+|---|---|---|
+| **Iterator Interface** | Traversal cursor contract (`hasNext()`, `next()`) | `Iterator<T>` |
+| **Iterable Interface** | Container contract returning an iterator (`getIterator()`) | `Iterable<T>` |
+| **Concrete Iterables** | Data structures hiding their storage details | `LinkedList`, `BinaryTree`, `Playlist` |
+| **Concrete Iterators** | Hold current traversal position/stack independently | `LinkedListIterator`, `BinaryTreeInorderIterator`, `PlaylistIterator` |
+
+**⚠️ The problem it solves:**
+Without Iterator, callers couple directly to `.next`, `.left/.right`, or `.songs[i]` — exposing private structure, making DFS/BFS traversal messy for callers, and preventing swapping underlying containers safely.
+
+```cpp
+// ❌ BAD: Client must understand pointers, explicit stacks, and vector indices
+LinkedList* cur = list; while (cur) { cout << cur->data; cur = cur->next; }
+// Plus writing stack-based inorder tree traversal inside main()!
+
+// ✅ GOOD (IteratorPattern.cpp): Uniform traversal loop across ALL collections
+Iterator<int>* it1 = list->getIterator();
+Iterator<int>* it2 = root->getIterator();      // Hidden stack-based inorder DFS!
+Iterator<Song>* it3 = playlist.getIterator();
+while (it2->hasNext()) { cout << it2->next() << " "; }
+```
+
+**💻 Code walkthrough:**
+
+*From `Lecture 29/C++ Code/IteratorPattern.cpp`:*
+```cpp
+template<typename T> class Iterator {
+public:
+    virtual bool hasNext() = 0;
+    virtual T next() = 0;
+};
+template<typename T> class Iterable {
+public:
+    virtual Iterator<T>* getIterator() = 0;
+};
+
+// LinkedList cursor: simply tracks LinkedList* current
+class LinkedListIterator : public Iterator<int> {
+    LinkedList* current;
+public:
+    LinkedListIterator(LinkedList* head) : current(head) {}
+    bool hasNext() override { return current != nullptr; }
+    int next() override { int val = current->data; current = current->next; return val; }
+};
+
+// BinaryTree lazy in-order DFS: pauses mid-traversal using an explicit stack!
+class BinaryTreeInorderIterator : public Iterator<int> {
+    stack<BinaryTree*> stk;
+    void pushLefts(BinaryTree* node) { while (node) { stk.push(node); node = node->left; } }
+public:
+    BinaryTreeInorderIterator(BinaryTree* root) { pushLefts(root); }
+    bool hasNext() override { return !stk.empty(); }
+    int next() override {
+        BinaryTree* node = stk.top(); stk.pop();
+        if (node->right) pushLefts(node->right);  // Queue right subtree's left spine lazily
+        return node->data;
+    }
+};
+```
+> **Why:** `BinaryTreeInorderIterator` doesn't dump the entire tree into an array upfront (`O(N)` memory) — it keeps only `O(h)` height pointers on `stk` and pauses cleanly after each `next()`! Meanwhile `main()` stays oblivious to the stack.
+
+**🖼️ UML / diagram:**
+
+Standard UML (from `Lecture 29/Standard UML.jpeg`):
+
+![Iterator Standard UML](assets/lecture-29/StandardUML.jpeg)
+
+Example UML (from `Lecture 29/Example UML.jpeg`):
+
+![Iterator Example UML](assets/lecture-29/ExampleUML.jpeg)
+
+> **How to read:**
+> - **Standard UML:** Left hierarchy is `Iterator` (`hasNext()`, `next()`); right hierarchy is `Iterable` (`getIterator()`, which returns an `Iterator`). Concrete iterators hold a reference back to their `ConcreteIterable` (`has a`).
+> - **Example UML:** Shows all three concrete pairs (`LinkedList`/`LinkedListIterator`, `BinaryTree`/`BinaryTreeIterator`, `Playlist`/`PlaylistIterator`) inheriting from `Iterable` and `Iterator` respectively, with `'has a'` arrows connecting each iterator to the container it traverses.
+
+**🔗 Connects to:** Uses **Factory Method** (Lecture 09) subtly — `Iterable::getIterator()` is literally a Factory Method creating the matching `Iterator` object! Pairs constantly with **Composite** (Lecture 19) when traversing trees cleanly, and backs C++ STL iterators (`begin()`/`end()`) & Java's `Iterable`/`Iterator` (`for-each` loops).
+
+**❌ Common mistakes:**
+- **Putting traversal state (`current` pointer or `index`) inside the container itself** — if traversal state lives inside `LinkedList` or `Playlist`, two loops traversing the same list concurrently will step on each other! Always store cursor state in the `Iterator` object.
+- **Copying the whole collection inside the iterator unnecessarily** — notice `PlaylistIterator(vector<Song> v)` in `IteratorPattern.cpp` copies the vector by value (`vec = v;`)! Passing a `const vector<Song>&` or pointer avoids duplicating a 10,000-song playlist (note also iterating while mutating the collection creates concurrent-modification hazards).
+- **Forgetting cleanup / virtual destructors** — `Iterator<T>` and `Iterable<T>` lack `virtual ~Iterator() {}`, and `main()` forgets to `delete iterator1`, `iterator2`, `iterator3`.
+
+**🎤 Interview one-liners:**
+- "Iterator decouples traversal algorithms from collection internals — giving callers a single `hasNext()/next()` contract across lists, arrays, and lazy `O(h)` tree traversals."
+- "Keeping cursor state inside a separate `Iterator` object instead of the container lets multiple callers traverse the same collection independently at the same time (Single Responsibility Principle)."
+
+**🧪 Self-test:**
+
+1. Why does `BinaryTreeInorderIterator` use `stack<BinaryTree*>` instead of recursion?
+<details><summary>Answer</summary>Standard recursion owns the call stack and runs to completion before returning. Storing an explicit `stack` inside `BinaryTreeInorderIterator` lets it **pause after yielding each node** in `next()` and resume on the next call, using only `O(h)` space.</details>
+
+2. Why shouldn't `Playlist` implement `hasNext()` and `next()` directly on itself instead of returning a `PlaylistIterator`?
+<details><summary>Answer</summary>Putting cursor state on `Playlist` violates SRP and breaks nested/concurrent loops (two iterators on the same playlist would overwrite the shared `index`).</details>
+
+3. What other pattern does `Iterable::getIterator()` technically represent?
+<details><summary>Answer</summary>**Factory Method** (Lecture 09) — subclasses (`LinkedList`, `BinaryTree`, `Playlist`) override `getIterator()` to instantiate the right concrete `Iterator`.</details>
+
+4. Trace the `stk` contents in `BinaryTreeInorderIterator` on the tree `2` (left `1`, right `3`) from `main()`.
+<details><summary>Answer</summary>Constructor `pushLefts(2)` pushes `[2, 1]`. Call 1: pops `1`, returns `1`. Call 2: pops `2`, sees `right = 3`, calls `pushLefts(3)` → pushes `[3]`, returns `2`. Call 3: pops `3`, returns `3`. `hasNext()` is now `false`.</details>
+
+**⚡ 10-second memory box:**
+> - **Iterator = Cursor separated from Container (`hasNext()` + `next()`).**
+> - Hides internal storage (`LinkedList` pointers, `BinaryTree` stack, `Playlist` vector) behind one uniform loop.
+> - Enables **multiple simultaneous traversals** and **lazy `O(h)` iteration**.
+
+---
+
+## Lecture 30: Flyweight Design Pattern
+
+**🎯 In one line:** Share heavy, unchanging intrinsic data across millions of objects while passing unique extrinsic coordinates at runtime.
+
+**🧠 The big idea (plain words):**
+Imagine a space shooter rendering **1,000,000 asteroids** on screen, made from only 3 visual types (`Red Rocky Iron`, `Blue Metallic Stone`, `Gray Icy Ice`). If every asteroid object stores its own `color`, `texture`, `material`, `length`, `width`, `weight` *plus* its `posX, posY, velocity`, you duplicate those heavy strings **1,000,000 times** — burning ~200+ MB of RAM! **Flyweight** splits every object into two pieces:
+1. **Intrinsic state** (shared, read-only): `AsteroidFlyweight` cached inside `AsteroidFactory` — created **only 3 times total**!
+2. **Extrinsic state** (unique per instance): `AsteroidContext` stores just a pointer to the shared flyweight + `posX, posY, velocityX, velocityY`, slashing RAM ~8–9×!
+
+**🌍 Real-world analogy:**
+Think of **chess pieces, trees in an open-world game, or characters in a Google Doc**. A 50-page document has 100,000 letters `'a'`. Word processors don't store a full 3D font curve, weight, and typeface bitmap 100,000 times! They store **one shared `'a'` Flyweight** per font style (*intrinsic*), and each character slot on screen only stores `(flyweight*, x, y)` (*extrinsic*).
+
+**📌 Key concepts:**
+
+| Term | Meaning | Repo example |
+|---|---|---|
+| **Intrinsic State** | Shared, invariant properties identical across many objects | `length, width, weight, color, texture, material` inside `AsteroidFlyweight` |
+| **Extrinsic State** | Unique context varying per object; passed to `render()` | `posX, posY, velocityX, velocityY` inside `AsteroidContext` |
+| **Flyweight** | Lightweight shared object holding only intrinsic state | `AsteroidFlyweight` |
+| **Flyweight Factory** | Pool/cache returning existing flyweight for a key instead of creating duplicates | `AsteroidFactory` using `unordered_map<string, AsteroidFlyweight*>` |
+
+**⚠️ The problem it solves:**
+Creating millions of full objects exhausts RAM by storing identical textures/meshes/strings over and over again.
+
+```cpp
+// ❌ BAD (WithoutFlyWeight.cpp): 1,000,000 objects each copy strings & dimensions (~200+ MB!)
+asteroids.push_back(new Asteroid(25, 25, 250, "Red", "Rocky", "Iron", x, y, vx, vy));
+
+// ✅ GOOD (WithFlyWeight.cpp): Only 3 AsteroidFlyweights cached + 1,000,000 tiny contexts (~23 MB!)
+AsteroidFlyweight* fw = AsteroidFactory::getAsteroid(25, 25, 250, "Red", "Rocky", "Iron");
+asteroids.push_back(new AsteroidContext(fw, x, y, vx, vy)); // just ptr + 4 ints!
+```
+
+**💻 Code walkthrough:**
+
+*From `Lecture 30/C++ Code/WithFlyWeight.cpp`:*
+```cpp
+// 1. Flyweight: INTRINSIC state only (shared & immutable)
+class AsteroidFlyweight {
+    int length, width, weight;
+    string color, texture, material;
+public:
+    AsteroidFlyweight(int l, int w, int wt, string col, string tex, string mat) { /* ... */ }
+
+    // Extrinsic coordinates are passed IN at call time, not stored here
+    void render(int posX, int posY, int velocityX, int velocityY) {
+        cout << "Rendering " << color << ", " << texture << ", " << material
+             << " asteroid at (" << posX << "," << posY << ")\n";
+    }
+};
+
+// 2. Flyweight Factory: caches & reuses identical flyweights by composite key
+class AsteroidFactory {
+    static unordered_map<string, AsteroidFlyweight*> flyweights;
+public:
+    static AsteroidFlyweight* getAsteroid(int l, int w, int wt,
+                                          string col, string tex, string mat) {
+        string key = to_string(l) + "_" + to_string(w) + "_" + to_string(wt)
+                   + "_" + col + "_" + tex + "_" + mat;
+        if (flyweights.find(key) == flyweights.end()) {
+            flyweights[key] = new AsteroidFlyweight(l, w, wt, col, tex, mat);
+        }
+        return flyweights[key];                    // Always reuses cached object for same key
+    }
+};
+
+// 3. Context: EXTRINSIC state only (tiny: 1 pointer + 4 ints ≈ 24 bytes)
+class AsteroidContext {
+    AsteroidFlyweight* flyweight;
+    int posX, posY, velocityX, velocityY;
+public:
+    void render() { flyweight->render(posX, posY, velocityX, velocityY); }
+};
+```
+> **Why:** Even when `ASTEROID_COUNT = 1000000`, `AsteroidFactory::getFlyweightCount()` returns just **`3`**. Each `AsteroidContext` drops from `3 strings + 7 ints + ~96 chars` (`~200+ bytes`) down to `sizeof(AsteroidFlyweight*) + 4 ints` (`24 bytes` on 64-bit).
+
+**🖼️ UML / diagram:**
+
+Standard UML (from `Lecture 30/Standard UML.jpeg`):
+
+![Flyweight Standard UML](assets/lecture-30/StandardUML.jpeg)
+
+> **How to read:**
+> - **Middle (`Flyweight`):** Stores shared intrinsic state and accepts extrinsic arguments in its methods.
+> - **Right (`FlyweightFactory`):** Maintains a `map<>` pool; `getFlyweight()` returns an existing `Flyweight` or creates it once on cache miss.
+> - **Left (`ExtrinsicContext`):** Holds a pointer `Flyweight fw` plus per-instance extrinsic data (`posX`, `posY`, etc.).
+
+**🔗 Connects to:** Often mistaken for **Singleton** (Lecture 10) or **Object Pool** — **Singleton** has *1 global instance total*; **Flyweight** caches *N distinct immutable variants* (one per unique intrinsic key) inside a **Factory** (Lecture 09) purely to save memory! Built heavily into real languages (Java `Integer.valueOf(-128..127)`, String interning pools).
+
+**❌ Common mistakes:**
+- **Mutating intrinsic state inside a Flyweight** — if one caller changes `flyweight->color = "Green"`, ALL 333,333 asteroids sharing that flyweight suddenly turn green! Intrinsic state MUST be immutable.
+- **Trying to apply Flyweight everywhere prematurely** — it makes code harder to read (splitting objects into Flyweight + Context + Factory); use it *only* when profiling shows huge counts of redundant objects draining RAM.
+- **Weak cache key design** — forgetting a field in `key` causes two different asteroid types to collide and wrongly share one flyweight.
+- **Note tiny repo bugs in `WithoutFlyWeight.cpp` / `WithFlyWeight.cpp`:** Both constructors mistakenly assign `this->weight = w;` instead of `this->weight = wt;` (lines 29 and 26 respectively), and `AsteroidFactory::cleanup()` clears the `unordered_map` without `delete`ing the 3 `AsteroidFlyweight*` pointers first.
+
+**🎤 Interview one-liners:**
+- "Flyweight cuts memory drastically when rendering millions of similar objects by sharing immutable intrinsic state via a Factory cache and passing unique extrinsic coordinates at runtime."
+- "Unlike Singleton (one instance of a class), Flyweight allows *multiple* shared instances keyed by intrinsic attributes — like Java's String pool or game terrain/tree meshes."
+
+**🧪 Self-test:**
+
+1. In the space game example (`1,000,000` asteroids, `3` types), how many `AsteroidFlyweight` objects and `AsteroidContext` objects exist in memory?
+<details><summary>Answer</summary>**3** `AsteroidFlyweight` objects (one per unique key in `AsteroidFactory`) and **1,000,000** lightweight `AsteroidContext` objects.</details>
+
+2. Classify each field of an Asteroid as **Intrinsic** or **Extrinsic**: `texture`, `posX`, `velocityY`, `material`, `color`.
+<details><summary>Answer</summary>**Intrinsic (shared):** `texture`, `material`, `color`. **Extrinsic (unique):** `posX`, `velocityY`.</details>
+
+3. Why MUST `AsteroidFlyweight` fields remain immutable after creation?
+<details><summary>Answer</summary>Because hundreds of thousands of `AsteroidContext` instances point to the exact same `AsteroidFlyweight` object — modifying it for one asteroid corrupts all others sharing that key.</details>
+
+4. How does Flyweight differ from Singleton and Object Pool?
+<details><summary>Answer</summary>**Singleton** enforces strictly 1 instance of a class globally. **Object Pool** lends *mutable* reusable objects exclusively (one borrower at a time). **Flyweight** shares *immutable* objects simultaneously across thousands of contexts at once.</details>
+
+**⚡ 10-second memory box:**
+> - **Flyweight = Memory diet via sharing:** Split **Intrinsic** (shared, immutable) vs **Extrinsic** (unique, passed in).
+> - **Factory `map` pool** keeps unique variants (`3` flyweights instead of `1,000,000` heavy copies).
+> - Mnemonic: **I-S / E-U** → **I**ntrinsic = **S**hared; **E**xtrinsic = **U**nique.
+
+---
+
+## 📊 Batch Recap — Lectures 26–30
+
+| Lecture | Topic | Core Idea | When to use it |
+|---|---|---|---|
+| 26 | Case Study: Zepto | DarkStore Singletons + `InventoryStore` DIP + `ReplenishStrategy` + multi-store order split | Quick-commerce / warehouse allocation systems with distance sorting |
+| 27 | Case Study: Tinder | `DatingApp` Facade + Location/Matcher Strategies + Observer match/chat alerts | Social matching, location discovery, and mutual-trigger notification flows |
+| 28 | Builder (+ Director & Step) | Fluent step-by-step assembly + central `.build()` check → immutable object | Classes with many optional params, constructors exploding, or mandatory order |
+| 29 | Iterator | Separate `hasNext()/next()` cursor from container (`LinkedList`, `BinaryTree`, `Playlist`) | Traversing diverse collections uniformly without exposing internals |
+| 30 | Flyweight | Share immutable Intrinsic state via Factory pool; pass unique Extrinsic state | Millions of similar objects causing high RAM usage (games, docs, icons) |
+
+---
+
+## 📋 Cheat Sheet — Lectures 26–30 (+ Interview Triggers for 21–30)
+
+### Creational, Behavioural & Structural Recap
+
+| Pattern | Category | Solves | Key Mechanism |
+|---|---|---|---|
+| **Builder** (L28) | Creational | Telescoping constructors & mutable objects | Private ctor + fluent `.withX()` + `.build()` (or Step interfaces) |
+| **Iterator** (L29) | Behavioural | Coupled / inconsistent traversal | `Iterable::getIterator()` returns stateful `Iterator<T>` |
+| **Flyweight** (L30) | Structural | RAM explosion from millions of copies | Factory caches shared **Intrinsic** object; callers pass **Extrinsic** state |
+
+### Flyweight vs Singleton vs Object Pool
+
+| | Flyweight | Singleton | Object Pool |
+|---|---|---|---|
+| **Instance count** | 1 per unique intrinsic key (`K` variants) | Strictly 1 global instance | Fixed pool of `N` reusable objects |
+| **Shared simultaneously?** | Yes (many contexts point to same flyweight) | Yes (globally accessed) | No (checked out by 1 caller at a time) |
+| **State mutability** | **Must be immutable** | Mutable shared state | Mutable (reset between borrows) |
+
+### Builder Variants Quick Guide
+
+```text
+Simple Fluent Builder:  Readable chaining + centralized runtime checks in .build()
+Builder + Director:     Adds reusable presets (e.g., createGetRequest, createJsonPostRequest)
+Step Builder:           Chained interfaces (UrlStep → MethodStep → ... → OptionalStep::build)
+                        → forces mandatory fields at COMPILE TIME!
+```
+
+### 🎯 Interview Symptom → Pattern Trigger (Lectures 21–30)
+
+| What the interviewer says… | Reach for… | Lecture |
+|---|---|---|
+| *"Only load heavy data when shown / check user role / hide remote RPC"* | **Proxy** (Virtual / Protection / Remote) | L21 |
+| *"Pass through handlers / dispense notes / filter chain / stop early"* | **Chain of Responsibility** | L22, L24 |
+| *"Fixed multi-step workflow + swap providers + auto-retry failures"* | **Template Method + Strategy + Proxy** | L23 |
+| *"Stackable promo rules + flat/percent/% cap + exclusive coupons"* | **Chain of Responsibility + Strategy + Template Method** | L24 |
+| *"M types of X combined with N types of Y (avoid M × N subclasses)"* | **Bridge** | L25 |
+| *"Find nearest stores/drivers + split across warehouses + restock rules"* | **Singletons + DIP Store + Strategy + Factory** | L26 |
+| *"Match nearby users + multiple scoring algorithms + notify on mutual action"* | **Facade + Strategy/Factory + Observer** | L27 |
+| *"Object has 8 optional parameters / must enforce mandatory fields cleanly"* | **Builder (+ Director / Step Builder)** | L28 |
+| *"Traverse trees, lists, playlists with one loop without exposing internals"* | **Iterator** | L29 |
+| *"Spawning 1,000,000 trees/particles/characters blows up RAM"* | **Flyweight** | L30 |
+
+---
+
+## 🗂️ Concepts Introduced So Far (Running List — Updated for Lectures 21–30)
+
+> *Cross-reference this in later batches.*
+
+| # | Concept | Lecture introduced | Category |
+|---|---|---|---|
+| 1 | OOP Pillars (Encapsulation, Abstraction, Inheritance, Polymorphism) | 01–03 | Fundamentals |
+| 2 | UML Class Diagrams | 04 | Modelling |
+| 3 | SOLID Principles (SRP, OCP, LSP, ISP, DIP) | 05–06 | Design Principles |
+| 4 | Design Patterns intro (Creational, Structural, Behavioural) | 07 | Patterns |
+| 5 | Strategy Pattern | 08 | Behavioural |
+| 6 | Factory Pattern (Simple, Method, Abstract) | 09 | Creational |
+| 7 | Singleton Pattern | 10 | Creational |
+| 8 | Facade Pattern (applied) | 11, 17, 18, 23, 27 | Structural |
+| 9 | Observer Pattern | 12, 27 | Behavioural |
+| 10 | Decorator Pattern | 13 | Structural |
+| 11 | Combining patterns in a system | 11, 14, 18, 23, 24, 26, 27 | System Design |
+| 12 | Command Pattern | 15 | Behavioural |
+| 13 | Adapter Pattern | 16 | Structural |
+| 14 | Facade Pattern (formal) | 17 | Structural |
+| 15 | Multi-pattern case study (Music Player) | 18 | System Design |
+| 16 | Composite Pattern | 19 | Structural |
+| 17 | Template Method Pattern | 20, 23, 24 | Behavioural |
+| 18 | Proxy Pattern (Virtual, Protection, Remote) | 21, 23 | Structural |
+| 19 | Chain of Responsibility Pattern | 22, 24 | Behavioural |
+| 20 | Multi-pattern case study (Payment Gateway) | 23 | System Design |
+| 21 | Multi-pattern case study (Discount Coupon Engine + thread safety) | 24 | System Design |
+| 22 | Bridge Pattern (Abstraction × Implementation) | 25 | Structural |
+| 23 | **Multi-pattern case study (Zepto Quick-Commerce)** | **26** | **System Design** |
+| 24 | **Multi-pattern case study (Tinder Dating App + Haversine)** | **27** | **System Design** |
+| 25 | **Builder Pattern (Simple, Director, Step Builder)** | **28** | **Creational** |
+| 26 | **Iterator Pattern (List, lazy O(h) Tree, Playlist)** | **29** | **Behavioural** |
+| 27 | **Flyweight Pattern (Intrinsic vs Extrinsic + Factory pool)** | **30** | **Structural** |
